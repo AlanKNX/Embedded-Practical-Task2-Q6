@@ -1,11 +1,3 @@
-/**
- * @file main.c
- * @brief Question 4: Mutex and Binary Semaphore - Single-Lane Loading-Dock Gate Beacon
- *        Target: Seeed Studio XIAO ESP32-C3 (ESP-IDF v5.x, FreeRTOS)
- *        Pinout: SW1 -> GPIO3 (D1), SW2 -> GPIO4 (D2), LED1 -> GPIO5 (D3),
- *                OLED SDA -> GPIO8 (D8), OLED SCL -> GPIO9 (D9)
- */
-
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
@@ -15,375 +7,320 @@
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_timer.h"
-#include "esp_log.h"
+#include "esp_err.h"
 
-/* =========================================================================
- * NAMED CONSTANTS & HARDWARE CONFIGURATION
- * ========================================================================= */
-static const char *TAG = "DOCK_GATE";
+/* ---------- Config ---------- */
+/* ---------- Config ---------- */
+#define PIN_LED1         GPIO_NUM_5   // Red    - Task 1 (Pump A, pad D3)
+#define PIN_LED2         GPIO_NUM_3   // Green  - Task 2 (Pump B, pad D1)
+#define PIN_LED3         GPIO_NUM_4   // Yellow - Task 3 (Pump C, pad D2)
+#define PIN_SW1          GPIO_NUM_20  // Switch 1 (pad D7)
+#define PIN_SW2          GPIO_NUM_21  // Switch 2 (pad D6)
+#define SW_PRESSED_LEVEL 0            // 0 = switch connects pin to GND, 1 = connects pin to 3V3
+#define DEBUG_SWITCH     1            // 1 = print raw switch levels on every change
+#define PIN_SDA          8            // OLED SDA (pad D8)
+#define PIN_SCL          9            // OLED SCL (pad D9)           // OLED SCL (pad D9)
+#define OLED_ADDR        0x3C
+#define OLED_W           128
+#define OLED_H           32
+#define COLS             21           // 21 characters of 6 px = 126 px
+#define LINES            4            // 4 lines of 8 px = 32 px
 
-/* GPIO Pin Mapping (Excludes GPIO6 & GPIO7; keeps active switches off strapping pins) */
-#define SW1_ENTERING_GPIO           GPIO_NUM_3   /* XIAO D1: Switch 1 (Active-Low) */
-#define SW2_LEAVING_GPIO            GPIO_NUM_4   /* XIAO D2: Switch 2 (Active-Low) */
-#define BEACON_LED1_GPIO            GPIO_NUM_5   /* XIAO D3: Red LED1 + 330 ohm */
-#define OLED_I2C_SDA_GPIO           GPIO_NUM_8   /* XIAO D8: Remapped I2C SDA */
-#define OLED_I2C_SCL_GPIO           GPIO_NUM_9   /* XIAO D9: Remapped I2C SCL */
+#define PUMP_RUN_MS      5000         // every pump runs 5 s
+#define DEBOUNCE_MS      50           // switch debounce
+#define REFUSE_SHOW_MS   2000         // how long "No Action Taken" stays visible
+#define PRIO_SWITCH      4
+#define PRIO_PUMP        3
+#define PRIO_DISPLAY     2
+#define PRIO_DEBUG       1
 
-/* Logic Level Constants */
-#define SWITCH_PRESSED_LEVEL        0
-#define LED_ON_LEVEL                1
-#define LED_OFF_LEVEL               0
-
-/* Timing Constants (milliseconds) */
-#define DEBOUNCE_DELAY_MS           50
-#define GATE_CYCLE_DURATION_MS      5000
-#define RAPID_BLINK_TOGGLE_MS       100
-#define SLOW_BLINK_TOGGLE_MS        1000
-#define REFUSED_DISPLAY_MS          600
-
-/* I2C & SSD1306 OLED Constants */
-#define I2C_PORT_NUM                I2C_NUM_0
-#define I2C_CLOCK_SPEED_HZ          400000
-#define I2C_XFER_TIMEOUT_MS         100
-#define SSD1306_I2C_ADDRESS         0x3C
-#define OLED_WIDTH_PX               128
-#define OLED_HEIGHT_PX              32
-#define OLED_MAX_CHARS_PER_LINE     21
-#define OLED_STATUS_LINE_1          1
-#define OLED_STATUS_LINE_2          2
-
-/* FreeRTOS Task Parameters */
-#define TASK_STACK_SIZE_BYTES       4096
-#define GATE_TASK_PRIORITY          (tskIDLE_PRIORITY + 2)
-
-/* Display Messages (Requirement R2) */
-static const char *MSG_RAPID_BLINK  = "LED Blinking: Rapid";
-static const char *MSG_SLOW_BLINK   = "LED Blinking: Slow";
-static const char *MSG_NO_ACTION_L1 = "No Action Is";
-static const char *MSG_NO_ACTION_L2 = "Performed";
-
-/* =========================================================================
- * GLOBAL RTOS HANDLES & SHARED STATE
- * ========================================================================= */
-static SemaphoreHandle_t xSw1Semaphore = NULL;
-static SemaphoreHandle_t xSw2Semaphore = NULL;
-static SemaphoreHandle_t xGateMutex    = NULL;
-static SemaphoreHandle_t xOledMutex    = NULL;
-
-static i2c_master_dev_handle_t xOledDevHandle = NULL;
-static const char *pcActiveGateStatus = NULL; /* Tracks active cycle text for T3 */
-
-/* 5x7 ASCII Font Table (0x20 ' ' to 0x7E '~') */
-static const uint8_t FONT_5X7[][5] = {
-    {0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x5F,0x00,0x00}, {0x00,0x07,0x00,0x07,0x00},
-    {0x14,0x7F,0x14,0x7F,0x14}, {0x24,0x2A,0x7F,0x2A,0x12}, {0x23,0x13,0x08,0x64,0x62},
-    {0x36,0x49,0x55,0x22,0x50}, {0x00,0x05,0x03,0x00,0x00}, {0x00,0x1C,0x22,0x41,0x00},
-    {0x00,0x41,0x22,0x1C,0x00}, {0x08,0x2A,0x1C,0x2A,0x08}, {0x08,0x08,0x3E,0x08,0x08},
-    {0x00,0x50,0x30,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08}, {0x00,0x60,0x60,0x00,0x00},
-    {0x20,0x10,0x08,0x04,0x02}, {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00},
-    {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31}, {0x18,0x14,0x12,0x7F,0x10},
-    {0x27,0x45,0x45,0x45,0x39}, {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
-    {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1E}, {0x00,0x36,0x36,0x00,0x00},
-    {0x00,0x56,0x36,0x00,0x00}, {0x00,0x08,0x14,0x22,0x41}, {0x14,0x14,0x14,0x14,0x14},
-    {0x41,0x22,0x14,0x08,0x00}, {0x02,0x01,0x51,0x09,0x06}, {0x32,0x49,0x79,0x41,0x3E},
-    {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x49,0x49,0x49,0x36}, {0x3E,0x41,0x41,0x41,0x22},
-    {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41}, {0x7F,0x09,0x09,0x01,0x01},
-    {0x3E,0x41,0x41,0x51,0x32}, {0x7F,0x08,0x08,0x08,0x7F}, {0x00,0x41,0x7F,0x41,0x00},
-    {0x20,0x40,0x41,0x3F,0x01}, {0x7F,0x08,0x14,0x22,0x41}, {0x7F,0x40,0x40,0x40,0x40},
-    {0x7F,0x02,0x04,0x02,0x7F}, {0x7F,0x04,0x08,0x10,0x7F}, {0x3E,0x41,0x41,0x41,0x3E},
-    {0x7F,0x09,0x09,0x09,0x06}, {0x3E,0x41,0x51,0x21,0x5E}, {0x7F,0x09,0x19,0x29,0x46},
-    {0x46,0x49,0x49,0x49,0x31}, {0x01,0x01,0x7F,0x01,0x01}, {0x3F,0x40,0x40,0x40,0x3F},
-    {0x1F,0x20,0x40,0x20,0x1F}, {0x7F,0x20,0x18,0x20,0x7F}, {0x63,0x14,0x08,0x14,0x63},
-    {0x03,0x04,0x78,0x04,0x03}, {0x61,0x51,0x49,0x45,0x43}, {0x00,0x00,0x7F,0x41,0x41},
-    {0x02,0x04,0x08,0x10,0x20}, {0x41,0x41,0x7F,0x00,0x00}, {0x04,0x02,0x01,0x02,0x04},
-    {0x40,0x40,0x40,0x40,0x40}, {0x00,0x01,0x02,0x04,0x00}, {0x20,0x54,0x54,0x54,0x78},
-    {0x7F,0x48,0x44,0x44,0x38}, {0x38,0x44,0x44,0x44,0x20}, {0x38,0x44,0x44,0x48,0x7F},
-    {0x38,0x54,0x54,0x54,0x18}, {0x08,0x7E,0x09,0x01,0x02}, {0x08,0x14,0x54,0x54,0x3C},
-    {0x7F,0x08,0x04,0x04,0x78}, {0x00,0x44,0x7D,0x40,0x00}, {0x20,0x40,0x44,0x3D,0x00},
-    {0x00,0x7F,0x10,0x28,0x44}, {0x00,0x41,0x7F,0x40,0x00}, {0x7C,0x04,0x18,0x04,0x78},
-    {0x7C,0x08,0x04,0x04,0x78}, {0x38,0x44,0x44,0x44,0x38}, {0x7C,0x14,0x14,0x14,0x08},
-    {0x08,0x14,0x14,0x18,0x7C}, {0x7C,0x08,0x04,0x04,0x08}, {0x48,0x54,0x54,0x54,0x20},
-    {0x04,0x3F,0x44,0x40,0x20}, {0x3C,0x40,0x40,0x20,0x7C}, {0x1C,0x20,0x40,0x20,0x1C},
-    {0x3C,0x40,0x30,0x40,0x3C}, {0x44,0x28,0x10,0x28,0x44}, {0x0C,0x50,0x50,0x50,0x3C},
-    {0x44,0x64,0x54,0x4C,0x44}
-};
-
-/* =========================================================================
- * SSD1306 OLED DRIVER (PROTECTED BY xOledMutex)
- * ========================================================================= */
-static esp_err_t oled_send_cmd(uint8_t cmd)
-{
-    uint8_t pkt[2] = {0x00, cmd};
-    return i2c_master_transmit(xOledDevHandle, pkt, sizeof(pkt), I2C_XFER_TIMEOUT_MS);
+// Delay of at least 1 tick, so a short delay never becomes 0 ticks (busy loop).
+static inline void delay_ms(uint32_t ms) {
+    TickType_t t = pdMS_TO_TICKS(ms);
+    vTaskDelay(t ? t : 1);
 }
 
-static void oled_clear(void)
-{
-    uint8_t zero_row[OLED_WIDTH_PX + 1];
-    memset(zero_row, 0x00, sizeof(zero_row));
-    zero_row[0] = 0x40;
+/* ---------- 5x7 font, ASCII 32..126 (one byte per column, bit0 = top) ---------- */
+static const uint8_t FONT5X7[95][5] = {
+    {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},{0x14,0x7F,0x14,0x7F,0x14},
+    {0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},{0x36,0x49,0x56,0x20,0x50},{0x00,0x08,0x07,0x03,0x00},
+    {0x00,0x1C,0x22,0x41,0x00},{0x00,0x41,0x22,0x1C,0x00},{0x2A,0x1C,0x7F,0x1C,0x2A},{0x08,0x08,0x3E,0x08,0x08},
+    {0x00,0x80,0x70,0x30,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x00,0x60,0x60,0x00},{0x20,0x10,0x08,0x04,0x02},
+    {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},{0x72,0x49,0x49,0x49,0x46},{0x21,0x41,0x49,0x4D,0x33},
+    {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x31},{0x41,0x21,0x11,0x09,0x07},
+    {0x36,0x49,0x49,0x49,0x36},{0x46,0x49,0x49,0x29,0x1E},{0x00,0x00,0x14,0x00,0x00},{0x00,0x40,0x34,0x00,0x00},
+    {0x00,0x08,0x14,0x22,0x41},{0x14,0x14,0x14,0x14,0x14},{0x00,0x41,0x22,0x14,0x08},{0x02,0x01,0x59,0x09,0x06},
+    {0x3E,0x41,0x5D,0x59,0x4E},{0x7C,0x12,0x11,0x12,0x7C},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},
+    {0x7F,0x41,0x41,0x41,0x3E},{0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},{0x3E,0x41,0x41,0x51,0x73},
+    {0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},
+    {0x7F,0x40,0x40,0x40,0x40},{0x7F,0x02,0x1C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
+    {0x7F,0x09,0x09,0x09,0x06},{0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},{0x26,0x49,0x49,0x49,0x32},
+    {0x03,0x01,0x7F,0x01,0x03},{0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},
+    {0x63,0x14,0x08,0x14,0x63},{0x03,0x04,0x78,0x04,0x03},{0x61,0x59,0x49,0x4D,0x43},{0x00,0x7F,0x41,0x41,0x00},
+    {0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x7F,0x00},{0x04,0x02,0x01,0x02,0x04},{0x40,0x40,0x40,0x40,0x40},
+    {0x00,0x03,0x07,0x08,0x00},{0x20,0x54,0x54,0x78,0x40},{0x7F,0x28,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x28},
+    {0x38,0x44,0x44,0x28,0x7F},{0x38,0x54,0x54,0x54,0x18},{0x00,0x08,0x7E,0x09,0x02},{0x18,0xA4,0xA4,0x9C,0x78},
+    {0x7F,0x08,0x04,0x04,0x78},{0x00,0x44,0x7D,0x40,0x00},{0x20,0x40,0x40,0x3D,0x00},{0x7F,0x10,0x28,0x44,0x00},
+    {0x00,0x41,0x7F,0x40,0x00},{0x7C,0x04,0x78,0x04,0x78},{0x7C,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},
+    {0xFC,0x18,0x24,0x24,0x18},{0x18,0x24,0x24,0x18,0xFC},{0x7C,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x24},
+    {0x04,0x04,0x3F,0x44,0x24},{0x3C,0x40,0x40,0x20,0x7C},{0x1C,0x20,0x40,0x20,0x1C},{0x3C,0x40,0x30,0x40,0x3C},
+    {0x44,0x28,0x10,0x28,0x44},{0x4C,0x90,0x90,0x90,0x7C},{0x44,0x64,0x54,0x4C,0x44},{0x00,0x08,0x36,0x41,0x00},
+    {0x00,0x00,0x77,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x02,0x01,0x02,0x04,0x02},
+};
 
-    for (uint8_t page = 0; page < (OLED_HEIGHT_PX / 8); page++) {
-        oled_send_cmd(0xB0 + page);
-        oled_send_cmd(0x00);
-        oled_send_cmd(0x10);
-        i2c_master_transmit(xOledDevHandle, zero_row, sizeof(zero_row), I2C_XFER_TIMEOUT_MS);
+/* ---------- OLED (SSD1306 128x32), only display_task writes to it ---------- */
+static i2c_master_dev_handle_t oled;
+static uint8_t fb[OLED_W * OLED_H / 8];
+static uint8_t tx[1 + OLED_W * OLED_H / 8];
+
+static void oled_init(i2c_master_bus_handle_t bus) {
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address  = OLED_ADDR,
+        .scl_speed_hz    = 400000,
+    };
+    ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &dev_cfg, &oled));
+
+    static const uint8_t init_seq[] = {
+        0x00,
+        0xAE, 0xD5, 0x80, 0xA8, 0x1F, 0xD3, 0x00, 0x40,
+        0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8, 0xDA, 0x02,
+        0x81, 0x8F, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6,
+        0x2E,
+        0x21, 0x00, OLED_W - 1,            // column window, set once
+        0x22, 0x00, (OLED_H / 8) - 1,      // page window, set once
+        0xAF,
+    };
+    ESP_ERROR_CHECK(i2c_master_transmit(oled, init_seq, sizeof(init_seq), 100));
+}
+
+static void oled_flush(void) {
+    tx[0] = 0x40;
+    memcpy(&tx[1], fb, sizeof(fb));
+    i2c_master_transmit(oled, tx, sizeof(tx), 100);
+}
+
+// Text line = one OLED page (8 px). Glyph columns map straight onto page bytes.
+static void put_text_at(int line, int x, const char *text) {
+    if (line < 0 || line >= LINES) return;
+    for (const char *p = text; *p && x + 5 <= OLED_W; p++, x += 6) {
+        char c = *p;
+        if (c < 32 || c > 126) c = '?';
+        memcpy(&fb[line * OLED_W + x], FONT5X7[c - 32], 5);
     }
 }
 
-static esp_err_t oled_init(void)
-{
-    i2c_master_bus_config_t bus_cfg = {
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .i2c_port = I2C_PORT_NUM,
-        .scl_io_num = OLED_I2C_SCL_GPIO,
-        .sda_io_num = OLED_I2C_SDA_GPIO,
+// Word-wrap text over several lines. Returns the next free line.
+static int put_wrapped(int line, const char *text) {
+    char buf[COLS + 1];
+    int n = 0;
+    const char *p = text;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != ' ') e++;
+        int wl = (int)(e - p);
+        if (wl > COLS) wl = COLS;
+        if (n > 0 && n + 1 + wl > COLS) {          // word does not fit: emit this line
+            buf[n] = '\0';
+            put_text_at(line, 0, buf);
+            line++; n = 0;
+        }
+        if (n > 0) buf[n++] = ' ';
+        memcpy(&buf[n], p, wl);
+        n += wl;
+        p = e;
+    }
+    if (n > 0) { buf[n] = '\0'; put_text_at(line, 0, buf); line++; }
+    return line;
+}
+
+/* ---------- Pumps ---------- */
+typedef struct {
+    const char    *name;        // for the serial log
+    const char    *msg;         // OLED text
+    gpio_num_t     led;
+    uint32_t       toggle_ms;   // blink: LED changes state every toggle_ms
+    TaskHandle_t   handle;
+    volatile bool  running;
+} pump_t;
+
+static pump_t pumps[3] = {
+    { .name = "Task 1 (Pump A)", .msg = "Task 1: Red LED 1 Blinking: Rapid",     .led = PIN_LED1, .toggle_ms = 100  },
+    { .name = "Task 2 (Pump B)", .msg = "Task 2: Green LED 2 Blinking: Slow",     .led = PIN_LED2, .toggle_ms = 1000 },
+    { .name = "Task 3 (Pump C)", .msg = "Task 3: Yellow LED 3 Blinking: Medium",  .led = PIN_LED3, .toggle_ms = 400  },
+};
+
+static SemaphoreHandle_t   permits;                 // counting semaphore: free start-up permits
+static volatile int64_t    refuse_until_us = 0;     // show "No Action Taken" until this time
+
+static inline long long now_ms(void) { return esp_timer_get_time() / 1000; }
+
+// Pump task: sleep until requested, take a permit WITHOUT waiting, run 5 s, give it back.
+static void pump_task(void *pv) {
+    pump_t *p = (pump_t *)pv;
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);              // wait for a start request
+
+        if (xSemaphoreTake(permits, 0) != pdTRUE) {           // no permit free: refuse
+            refuse_until_us = esp_timer_get_time() + (int64_t)REFUSE_SHOW_MS * 1000;
+            printf("[%6lld ms] %s: request refused, no permit free -> No Action Taken\n",
+                   now_ms(), p->name);
+            continue;                                         // nothing starts
+        }
+
+        p->running = true;                                    // OLED text appears via display_task
+        printf("[%6lld ms] %s: permit taken (%u free) -> %s\n",
+               now_ms(), p->name, (unsigned)uxSemaphoreGetCount(permits), p->msg);
+
+        int64_t end = esp_timer_get_time() + (int64_t)PUMP_RUN_MS * 1000;
+        bool on = false;
+        while (1) {
+            int64_t remaining_ms = (end - esp_timer_get_time()) / 1000;
+            if (remaining_ms <= 0) break;
+            on = !on;
+            gpio_set_level(p->led, on);                       // blink at the pump's rate
+            uint32_t d = p->toggle_ms;
+            if ((int64_t)d > remaining_ms) d = (uint32_t)remaining_ms;
+            delay_ms(d);
+        }
+        gpio_set_level(p->led, 0);                            // LED off
+
+        p->running = false;
+        xSemaphoreGive(permits);                              // give the permit back
+        printf("[%6lld ms] %s: finished, permit returned (%u free)\n",
+               now_ms(), p->name, (unsigned)uxSemaphoreGetCount(permits));
+
+        ulTaskNotifyTake(pdTRUE, 0);                          // drop any stale request
+    }
+}
+
+/* ---------- Switch task ---------- */
+static inline bool sw1_pressed(void) { return gpio_get_level(PIN_SW1) == SW_PRESSED_LEVEL; }
+static inline bool sw2_pressed(void) { return gpio_get_level(PIN_SW2) == SW_PRESSED_LEVEL; }
+
+static void request_pump(int id) {
+    if (pumps[id].running) {
+        printf("[%6lld ms] %s already running, request ignored\n", now_ms(), pumps[id].name);
+        return;
+    }
+    xTaskNotifyGive(pumps[id].handle);                        // ask the pump task to start
+}
+
+static void switch_task(void *pv) {
+    while (1) {
+        if (!sw1_pressed() && !sw2_pressed()) {               // idle: poll every 10 ms
+            delay_ms(10);
+            continue;
+        }
+        delay_ms(DEBOUNCE_MS);                                // 50 ms debounce window
+        bool s1 = sw1_pressed();                              // read both switches together
+        bool s2 = sw2_pressed();
+
+        if (s1 && s2) {
+            printf("[%6lld ms] Switch 1 + Switch 2 pressed -> request Pump C\n", now_ms());
+            request_pump(2);
+        } else if (s1) {
+            printf("[%6lld ms] Switch 1 pressed -> request Pump A\n", now_ms());
+            request_pump(0);
+        } else if (s2) {
+            printf("[%6lld ms] Switch 2 pressed -> request Pump B\n", now_ms());
+            request_pump(1);
+        }
+
+        while (sw1_pressed() || sw2_pressed()) {              // wait until both released
+            delay_ms(10);
+        }
+        delay_ms(DEBOUNCE_MS);
+    }
+}
+
+#if DEBUG_SWITCH
+// Prints the raw pin levels whenever they change. Released = idle level, pressed = other level.
+static void debug_task(void *pv) {
+    int l1 = -1, l2 = -1;
+    while (1) {
+        int a = gpio_get_level(PIN_SW1);
+        int b = gpio_get_level(PIN_SW2);
+        if (a != l1 || b != l2) {
+            l1 = a; l2 = b;
+            printf("[%6lld ms] raw levels: SW1 (GPIO%d) = %d, SW2 (GPIO%d) = %d\n",
+                   now_ms(), (int)PIN_SW1, a, (int)PIN_SW2, b);
+        }
+        delay_ms(5);
+    }
+}
+#endif
+
+/* ---------- Display task ---------- */
+static void display_task(void *pv) {
+    int last_sig = -1;
+    while (1) {
+        bool refusing = esp_timer_get_time() < refuse_until_us;
+        int sig = refusing ? 100
+                           : ((pumps[0].running ? 1 : 0) | (pumps[1].running ? 2 : 0) | (pumps[2].running ? 4 : 0));
+        if (sig != last_sig) {                                // redraw only on change
+            last_sig = sig;
+            memset(fb, 0, sizeof(fb));
+            if (refusing) {
+                put_text_at(1, (OLED_W - 15 * 6) / 2, "No Action Taken");
+            } else if (sig == 0) {
+                put_text_at(0, 0, "Pump Start-Up Panel");
+                put_text_at(1, 0, "Sw1=A  Sw2=B  Both=C");
+                put_text_at(2, 0, "Max 2 pumps at once");
+            } else {
+                int line = 0;
+                for (int i = 0; i < 3; i++)
+                    if (pumps[i].running) line = put_wrapped(line, pumps[i].msg);
+            }
+            oled_flush();
+        }
+        delay_ms(50);
+    }
+}
+
+void app_main(void) {
+    // LEDs: outputs, off
+    gpio_config_t leds = {
+        .pin_bit_mask = (1ULL << PIN_LED1) | (1ULL << PIN_LED2) | (1ULL << PIN_LED3),
+        .mode         = GPIO_MODE_OUTPUT,
+    };
+    gpio_config(&leds);
+    for (int i = 0; i < 3; i++) gpio_set_level(pumps[i].led, 0);
+
+    // Switches: inputs. Pull-up if pressed = low, pull-down if pressed = high.
+    gpio_config_t sws = {
+        .pin_bit_mask = (1ULL << PIN_SW1) | (1ULL << PIN_SW2),
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = (SW_PRESSED_LEVEL == 0) ? GPIO_PULLUP_ENABLE   : GPIO_PULLUP_DISABLE,
+        .pull_down_en = (SW_PRESSED_LEVEL == 0) ? GPIO_PULLDOWN_DISABLE : GPIO_PULLDOWN_ENABLE,
+    };
+    gpio_config(&sws);
+
+    // I2C + OLED
+    i2c_master_bus_config_t bc = {
+        .clk_source        = I2C_CLK_SRC_DEFAULT,
+        .i2c_port          = I2C_NUM_0,
+        .sda_io_num        = PIN_SDA,
+        .scl_io_num        = PIN_SCL,
         .glitch_ignore_cnt = 7,
         .flags.enable_internal_pullup = true,
     };
-    i2c_master_bus_handle_t bus_handle;
-    ESP_ERROR_CHECK(i2c_new_master_bus(&bus_cfg, &bus_handle));
+    i2c_master_bus_handle_t bus;
+    ESP_ERROR_CHECK(i2c_new_master_bus(&bc, &bus));
+    oled_init(bus);
 
-    i2c_device_config_t dev_cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = SSD1306_I2C_ADDRESS,
-        .scl_speed_hz = I2C_CLOCK_SPEED_HZ,
-    };
-    ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_handle, &dev_cfg, &xOledDevHandle));
+    // Permit logic: counting semaphore, maximum 2, initial count 2
+    permits = xSemaphoreCreateCounting(2, 2);
+    printf("Pump panel ready: 2 start-up permits, tick rate %d Hz\n", (int)configTICK_RATE_HZ);
 
-    const uint8_t multiplex = (OLED_HEIGHT_PX == 32) ? 0x1F : 0x3F;
-    const uint8_t com_pins  = (OLED_HEIGHT_PX == 32) ? 0x02 : 0x12;
-
-    const uint8_t init_cmds[] = {
-        0xAE, 0x20, 0x02, 0xB0, 0xC8, 0x00, 0x10, 0x40,
-        0x81, 0xCF, 0xA1, 0xA6, 0xA8, multiplex, 0xA4, 0xD3,
-        0x00, 0xD5, 0x80, 0xD9, 0xF1, 0xDA, com_pins, 0xDB,
-        0x40, 0x8D, 0x14, 0xAF
-    };
-    for (size_t i = 0; i < sizeof(init_cmds); i++) {
-        if (oled_send_cmd(init_cmds[i]) != ESP_OK) {
-            return ESP_FAIL;
-        }
-    }
-    oled_clear();
-    return ESP_OK;
-}
-
-static void oled_write_page(uint8_t page, const char *text)
-{
-    char padded[OLED_MAX_CHARS_PER_LINE];
-    uint8_t pixel_buf[OLED_WIDTH_PX + 1];
-
-    size_t len = strnlen(text, OLED_MAX_CHARS_PER_LINE);
-    memset(padded, ' ', OLED_MAX_CHARS_PER_LINE);
-    memcpy(padded, text, len);
-
-    memset(pixel_buf, 0x00, sizeof(pixel_buf));
-    pixel_buf[0] = 0x40;
-
-    for (size_t i = 0; i < OLED_MAX_CHARS_PER_LINE; i++) {
-        char c = padded[i];
-        uint8_t idx = (c >= 0x20 && c <= 0x7E) ? (uint8_t)(c - 0x20) : 0;
-        memcpy(&pixel_buf[1 + (i * 6)], FONT_5X7[idx], 5);
-    }
-
-    oled_send_cmd(0xB0 + page);
-    oled_send_cmd(0x00);
-    oled_send_cmd(0x10);
-    i2c_master_transmit(xOledDevHandle, pixel_buf, sizeof(pixel_buf), I2C_XFER_TIMEOUT_MS);
-}
-
-/**
- * @brief Thread-safe helper to update the two-line OLED status message.
- */
-static void oled_show_status(const char *line1, const char *line2)
-{
-    if (xSemaphoreTake(xOledMutex, portMAX_DELAY) == pdTRUE) {
-        oled_write_page(OLED_STATUS_LINE_1, line1);
-        oled_write_page(OLED_STATUS_LINE_2, line2);
-        xSemaphoreGive(xOledMutex);
-    }
-}
-
-/* =========================================================================
- * GPIO INTERRUPT SERVICE ROUTINES (SHORT, ...FromISR API ONLY)
- * ========================================================================= */
-static void IRAM_ATTR sw1_isr_handler(void *arg)
-{
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    xSemaphoreGiveFromISR(xSw1Semaphore, &xHigherPriorityTaskWoken);
-    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
-}
-
-static void IRAM_ATTR sw2_isr_handler(void *arg)
-{
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    xSemaphoreGiveFromISR(xSw2Semaphore, &xHigherPriorityTaskWoken);
-    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
-}
-
-/* =========================================================================
- * SHARED GATE CONTROLLER ROUTINE (CALLED BY BOTH GATE TASKS)
- * ========================================================================= */
-static void process_gate_request(const char *task_name,
-                                 SemaphoreHandle_t xMySwitchSem,
-                                 uint32_t toggle_period_ms,
-                                 const char *active_oled_msg)
-{
-    /* 1. Software debounce delay (50 ms) */
-    vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_DELAY_MS));
-
-    /* Drain any extra bounce interrupt that occurred during the 50 ms window */
-    xSemaphoreTake(xMySwitchSem, 0);
-
-    /* 2. Sample steady-state levels of both active-low switches */
-    bool sw1_pressed = (gpio_get_level(SW1_ENTERING_GPIO) == SWITCH_PRESSED_LEVEL);
-    bool sw2_pressed = (gpio_get_level(SW2_LEAVING_GPIO)  == SWITCH_PRESSED_LEVEL);
-
-    /* Requirement R1 & Test T2: If both buttons are pressed together, do nothing */
-    if (sw1_pressed && sw2_pressed) {
-        ESP_LOGW(TAG, "[%s] Both switches pressed simultaneously -> %s %s",
-                 task_name, MSG_NO_ACTION_L1, MSG_NO_ACTION_L2);
-        if (pcActiveGateStatus == NULL) {
-            oled_show_status(MSG_NO_ACTION_L1, MSG_NO_ACTION_L2);
-        }
-        return;
-    }
-
-    /* Ignore spurious release noise if neither button is held after debounce */
-    if (!sw1_pressed && !sw2_pressed) {
-        return;
-    }
-
-    /* 3. Attempt non-blocking acquisition of the gate & LED1 mutex (timeout = 0) */
-    if (xSemaphoreTake(xGateMutex, 0) == pdTRUE) {
-        ESP_LOGI(TAG, "[%s] Gate granted -> %s (5 s cycle)", task_name, active_oled_msg);
-
-        pcActiveGateStatus = active_oled_msg;
-        oled_show_status(active_oled_msg, "");
-
-        /* Blink LED1 for 5 seconds at the assigned toggle period */
-        uint32_t elapsed_ms = 0;
-        int led_state = LED_ON_LEVEL;
-        gpio_set_level(BEACON_LED1_GPIO, led_state);
-
-        while (elapsed_ms < GATE_CYCLE_DURATION_MS) {
-            vTaskDelay(pdMS_TO_TICKS(toggle_period_ms));
-            elapsed_ms += toggle_period_ms;
-            if (elapsed_ms < GATE_CYCLE_DURATION_MS) {
-                led_state = !led_state;
-                gpio_set_level(BEACON_LED1_GPIO, led_state);
-            }
-        }
-
-        /* End of 5 s cycle: turn beacon off, update OLED to idle, release mutex */
-        gpio_set_level(BEACON_LED1_GPIO, LED_OFF_LEVEL);
-        pcActiveGateStatus = NULL;
-        oled_show_status(MSG_NO_ACTION_L1, MSG_NO_ACTION_L2);
-
-        ESP_LOGI(TAG, "[%s] 5 s cycle complete -> Gate released", task_name);
-        xSemaphoreGive(xGateMutex);
-    } else {
-        /* Requirement R2 & Test T3: Gate busy -> refuse request & show briefly */
-        ESP_LOGW(TAG, "[%s] Gate busy, request refused -> %s %s",
-                 task_name, MSG_NO_ACTION_L1, MSG_NO_ACTION_L2);
-
-        oled_show_status(MSG_NO_ACTION_L1, MSG_NO_ACTION_L2);
-        vTaskDelay(pdMS_TO_TICKS(REFUSED_DISPLAY_MS));
-
-        /* Restore active cycle's OLED text if the other task is still running */
-        const char *ongoing = pcActiveGateStatus;
-        if (ongoing != NULL) {
-            oled_show_status(ongoing, "");
-        }
-    }
-}
-
-/* =========================================================================
- * FREERTOS TASKS
- * ========================================================================= */
-
-/**
- * @brief Task 1: Waits for Switch 1 ("truck entering") and blinks rapidly (100 ms).
- */
-static void vEnterGateTask(void *pvParameters)
-{
-    while (1) {
-        if (xSemaphoreTake(xSw1Semaphore, portMAX_DELAY) == pdTRUE) {
-            process_gate_request("Task 1 (Enter)",
-                                 xSw1Semaphore,
-                                 RAPID_BLINK_TOGGLE_MS,
-                                 MSG_RAPID_BLINK);
-        }
-    }
-}
-
-/**
- * @brief Task 2: Waits for Switch 2 ("truck leaving") and blinks slowly (1000 ms).
- */
-static void vLeaveGateTask(void *pvParameters)
-{
-    while (1) {
-        if (xSemaphoreTake(xSw2Semaphore, portMAX_DELAY) == pdTRUE) {
-            process_gate_request("Task 2 (Leave)",
-                                 xSw2Semaphore,
-                                 SLOW_BLINK_TOGGLE_MS,
-                                 MSG_SLOW_BLINK);
-        }
-    }
-}
-
-/* =========================================================================
- * APPLICATION ENTRY POINT
- * ========================================================================= */
-void app_main(void)
-{
-    /* Configure Red Beacon LED1 output (initially OFF) */
-    gpio_config_t led_cfg = {
-        .pin_bit_mask = (1ULL << BEACON_LED1_GPIO),
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    ESP_ERROR_CHECK(gpio_config(&led_cfg));
-    gpio_set_level(BEACON_LED1_GPIO, LED_OFF_LEVEL);
-
-    /* Configure SW1 and SW2 inputs with internal pull-ups & falling-edge ISRs */
-    gpio_config_t sw_cfg = {
-        .pin_bit_mask = (1ULL << SW1_ENTERING_GPIO) | (1ULL << SW2_LEAVING_GPIO),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_NEGEDGE,
-    };
-    ESP_ERROR_CHECK(gpio_config(&sw_cfg));
-
-    /* Create FreeRTOS binary semaphores and mutexes before enabling interrupts */
-    xSw1Semaphore = xSemaphoreCreateBinary();
-    xSw2Semaphore = xSemaphoreCreateBinary();
-    xGateMutex    = xSemaphoreCreateMutex();
-    xOledMutex    = xSemaphoreCreateMutex();
-    configASSERT(xSw1Semaphore && xSw2Semaphore && xGateMutex && xOledMutex);
-
-    /* Initialize OLED and display initial idle message */
-    if (oled_init() == ESP_OK) {
-        oled_show_status(MSG_NO_ACTION_L1, MSG_NO_ACTION_L2);
-    } else {
-        ESP_LOGE(TAG, "SSD1306 OLED initialization failed; check wiring on GPIO8/GPIO9");
-    }
-
-    /* Install GPIO ISR service and attach handlers */
-    ESP_ERROR_CHECK(gpio_install_isr_service(0));
-    ESP_ERROR_CHECK(gpio_isr_handler_add(SW1_ENTERING_GPIO, sw1_isr_handler, NULL));
-    ESP_ERROR_CHECK(gpio_isr_handler_add(SW2_LEAVING_GPIO,  sw2_isr_handler, NULL));
-
-    /* Create gate control tasks */
-    xTaskCreate(vEnterGateTask, "EnterGateTask", TASK_STACK_SIZE_BYTES,
-                NULL, GATE_TASK_PRIORITY, NULL);
-    xTaskCreate(vLeaveGateTask, "LeaveGateTask", TASK_STACK_SIZE_BYTES,
-                NULL, GATE_TASK_PRIORITY, NULL);
-
-    ESP_LOGI(TAG, "Loading-Dock Gate Beacon initialized (Idle: %s %s)",
-             MSG_NO_ACTION_L1, MSG_NO_ACTION_L2);
+    xTaskCreate(pump_task, "Task 1", 4096, &pumps[0], PRIO_PUMP, &pumps[0].handle);
+    xTaskCreate(pump_task, "Task 2", 4096, &pumps[1], PRIO_PUMP, &pumps[1].handle);
+    xTaskCreate(pump_task, "Task 3", 4096, &pumps[2], PRIO_PUMP, &pumps[2].handle);
+    xTaskCreate(display_task, "Display", 4096, NULL, PRIO_DISPLAY, NULL);
+    xTaskCreate(switch_task,  "Switch",  4096, NULL, PRIO_SWITCH,  NULL);
+#if DEBUG_SWITCH
+    xTaskCreate(debug_task, "Debug", 3072, NULL, PRIO_DEBUG, NULL);
+#endif
 }
