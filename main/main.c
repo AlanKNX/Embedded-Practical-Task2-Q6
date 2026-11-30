@@ -4,37 +4,37 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/event_groups.h"
+#include "esp_random.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "esp_attr.h"
 #include "esp_timer.h"
 #include "esp_err.h"
 
 /* ---------- Config ---------- */
-/* ---------- Config ---------- */
-#define PIN_LED1         GPIO_NUM_5   // Red    - Task 1 (Pump A, pad D3)
-#define PIN_LED2         GPIO_NUM_3   // Green  - Task 2 (Pump B, pad D1)
-#define PIN_LED3         GPIO_NUM_4   // Yellow - Task 3 (Pump C, pad D2)
-#define PIN_SW1          GPIO_NUM_20  // Switch 1 (pad D7)
-#define PIN_SW2          GPIO_NUM_21  // Switch 2 (pad D6)
-#define SW_PRESSED_LEVEL 0            // 0 = switch connects pin to GND, 1 = connects pin to 3V3
-#define DEBUG_SWITCH     1            // 1 = print raw switch levels on every change
-#define PIN_SDA          8            // OLED SDA (pad D8)
-#define PIN_SCL          9            // OLED SCL (pad D9)           // OLED SCL (pad D9)
-#define OLED_ADDR        0x3C
-#define OLED_W           128
-#define OLED_H           32
-#define COLS             21           // 21 characters of 6 px = 126 px
-#define LINES            4            // 4 lines of 8 px = 32 px
+#define PIN_BUZZER        GPIO_NUM_3    // Active buzzer (pad D1), high = on (use GPIO_NUM_5 if on D3)
+#define PIN_BTN1          GPIO_NUM_20   // Button 1: smoke / fumes (pad D7), to GND
+#define PIN_BTN2          GPIO_NUM_21   // Button 2: sunlight / spotlight (pad D6), to GND
+#define PIN_SDA           GPIO_NUM_8    // OLED SDA (pad D8)
+#define PIN_SCL           GPIO_NUM_9    // OLED SCL (pad D9)
+#define OLED_ADDR         0x3C
+#define OLED_W            128
+#define OLED_H            32
+#define COLS              21            // 21 characters of 6 px = 126 px
+#define LINES             4             // 4 lines of 8 px = 32 px
 
-#define PUMP_RUN_MS      5000         // every pump runs 5 s
-#define DEBOUNCE_MS      50           // switch debounce
-#define REFUSE_SHOW_MS   2000         // how long "No Action Taken" stays visible
-#define PRIO_SWITCH      4
-#define PRIO_PUMP        3
-#define PRIO_DISPLAY     2
-#define PRIO_DEBUG       1
+#define AQI_NORMAL_MAX    200           // normal AQI: random 0..200
+#define LUX_NORMAL_MAX    800           // normal light: random 0..800 lux
+#define AQI_ALARM_VALUE   420           // pushed value, above 300
+#define LUX_ALARM_VALUE   1200          // pushed value, above 1000
+#define REFRESH_MS        1000          // normal data refresh period
+#define BUZZER_MS         2000          // buzzer time per event
+#define DEBOUNCE_MS       50            // ISR debounce window
+#define PRIO_TASK1        3
+#define PRIO_TASK2        4
 
-// Delay of at least 1 tick, so a short delay never becomes 0 ticks (busy loop).
+// Delay of at least 1 tick, so a short delay never becomes 0 ticks.
 static inline void delay_ms(uint32_t ms) {
     TickType_t t = pdMS_TO_TICKS(ms);
     vTaskDelay(t ? t : 1);
@@ -68,10 +68,11 @@ static const uint8_t FONT5X7[95][5] = {
     {0x00,0x00,0x77,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x02,0x01,0x02,0x04,0x02},
 };
 
-/* ---------- OLED (SSD1306 128x32), only display_task writes to it ---------- */
+/* ---------- OLED (SSD1306 128x32) ---------- */
 static i2c_master_dev_handle_t oled;
 static uint8_t fb[OLED_W * OLED_H / 8];
 static uint8_t tx[1 + OLED_W * OLED_H / 8];
+static SemaphoreHandle_t oled_mtx;      // mutex: only one task at a time may use the OLED
 
 static void oled_init(i2c_master_bus_handle_t bus) {
     i2c_device_config_t dev_cfg = {
@@ -110,7 +111,7 @@ static void put_text_at(int line, int x, const char *text) {
     }
 }
 
-// Word-wrap text over several lines. Returns the next free line.
+// Word-wrap text over several lines, starting at `line`. Returns the next free line.
 static int put_wrapped(int line, const char *text) {
     char buf[COLS + 1];
     int n = 0;
@@ -136,191 +137,200 @@ static int put_wrapped(int line, const char *text) {
     return line;
 }
 
-/* ---------- Pumps ---------- */
-typedef struct {
-    const char    *name;        // for the serial log
-    const char    *msg;         // OLED text
-    gpio_num_t     led;
-    uint32_t       toggle_ms;   // blink: LED changes state every toggle_ms
-    TaskHandle_t   handle;
-    volatile bool  running;
-} pump_t;
+/* ---------- Event group ---------- */
+#define BIT_BTN1_PRESSED                        (1 << 0)   // set by Button 1 ISR
+#define BIT_BTN2_PRESSED                        (1 << 1)   // set by Button 2 ISR
+#define EVENT_FLAG_AIR_QUALITY_OUT_OF_RANGE     (1 << 2)   // set by Task 1, cleared by Task 2
+#define EVENT_FLAG_LIGHT_INTENSITY_OUT_OF_RANGE (1 << 3)   // set by Task 1, cleared by Task 2
 
-static pump_t pumps[3] = {
-    { .name = "Task 1 (Pump A)", .msg = "Task 1: Red LED 1 Blinking: Rapid",     .led = PIN_LED1, .toggle_ms = 100  },
-    { .name = "Task 2 (Pump B)", .msg = "Task 2: Green LED 2 Blinking: Slow",     .led = PIN_LED2, .toggle_ms = 1000 },
-    { .name = "Task 3 (Pump C)", .msg = "Task 3: Yellow LED 3 Blinking: Medium",  .led = PIN_LED3, .toggle_ms = 400  },
-};
-
-static SemaphoreHandle_t   permits;                 // counting semaphore: free start-up permits
-static volatile int64_t    refuse_until_us = 0;     // show "No Action Taken" until this time
+static EventGroupHandle_t eg;
+static SemaphoreHandle_t  data_mtx;                        // protects the shared readings
+static volatile int g_aqi = 0, g_lux = 0;                  // shared readings
 
 static inline long long now_ms(void) { return esp_timer_get_time() / 1000; }
 
-// Pump task: sleep until requested, take a permit WITHOUT waiting, run 5 s, give it back.
-static void pump_task(void *pv) {
-    pump_t *p = (pump_t *)pv;
+/* ---------- Button ISRs (with debounce) ---------- */
+typedef struct { EventBits_t bit; volatile int64_t last_us; } btn_t;
+static btn_t btn[2] = {
+    { .bit = BIT_BTN1_PRESSED, .last_us = 0 },
+    { .bit = BIT_BTN2_PRESSED, .last_us = 0 },
+};
+
+static void IRAM_ATTR btn_isr(void *arg) {
+    btn_t *b = (btn_t *)arg;
+    int64_t now = esp_timer_get_time();
+    if (now - b->last_us < (int64_t)DEBOUNCE_MS * 1000) return;   // ignore bounce
+    b->last_us = now;
+    BaseType_t woken = pdFALSE;
+    xEventGroupSetBitsFromISR(eg, b->bit, &woken);
+    portYIELD_FROM_ISR(woken);
+}
+
+/* ---------- OLED screens ---------- */
+static void show_normal(int aqi, int lux) {
+    char l[32];
+    xSemaphoreTake(oled_mtx, portMAX_DELAY);
+    memset(fb, 0, sizeof(fb));
+    put_wrapped(0, "System Running Normally");        // 2 lines
+    snprintf(l, sizeof(l), "AQI: %d", aqi);           put_text_at(2, 0, l);
+    snprintf(l, sizeof(l), "Light: %d lux", lux);     put_text_at(3, 0, l);
+    oled_flush();
+    xSemaphoreGive(oled_mtx);
+}
+
+static void show_alert(const char *msg, const char *value_line) {
+    xSemaphoreTake(oled_mtx, portMAX_DELAY);
+    memset(fb, 0, sizeof(fb));
+    put_wrapped(0, msg);                              // 2 lines
+    put_text_at(3, 0, value_line);
+    oled_flush();
+    xSemaphoreGive(oled_mtx);
+}
+
+/* ---------- Task 1: data generator ---------- */
+static void task1_generator(void *pv) {
     while (1) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);              // wait for a start request
-
-        if (xSemaphoreTake(permits, 0) != pdTRUE) {           // no permit free: refuse
-            refuse_until_us = esp_timer_get_time() + (int64_t)REFUSE_SHOW_MS * 1000;
-            printf("[%6lld ms] %s: request refused, no permit free -> No Action Taken\n",
-                   now_ms(), p->name);
-            continue;                                         // nothing starts
+        // Wait up to 1 s for a button bit; the timeout is the 1 s refresh period.
+        EventBits_t b = xEventGroupWaitBits(eg, BIT_BTN1_PRESSED | BIT_BTN2_PRESSED,
+                                            pdTRUE /*clear*/, pdFALSE /*any*/,
+                                            pdMS_TO_TICKS(REFRESH_MS));
+        if (b & BIT_BTN1_PRESSED) {
+            xSemaphoreTake(data_mtx, portMAX_DELAY);
+            g_aqi = AQI_ALARM_VALUE;
+            xSemaphoreGive(data_mtx);
+            xEventGroupSetBits(eg, EVENT_FLAG_AIR_QUALITY_OUT_OF_RANGE);
+            printf("[%6lld ms] Task 1: Button 1 -> AQI=%d, air-quality flag set\n", now_ms(), AQI_ALARM_VALUE);
         }
-
-        p->running = true;                                    // OLED text appears via display_task
-        printf("[%6lld ms] %s: permit taken (%u free) -> %s\n",
-               now_ms(), p->name, (unsigned)uxSemaphoreGetCount(permits), p->msg);
-
-        int64_t end = esp_timer_get_time() + (int64_t)PUMP_RUN_MS * 1000;
-        bool on = false;
-        while (1) {
-            int64_t remaining_ms = (end - esp_timer_get_time()) / 1000;
-            if (remaining_ms <= 0) break;
-            on = !on;
-            gpio_set_level(p->led, on);                       // blink at the pump's rate
-            uint32_t d = p->toggle_ms;
-            if ((int64_t)d > remaining_ms) d = (uint32_t)remaining_ms;
-            delay_ms(d);
+        if (b & BIT_BTN2_PRESSED) {
+            xSemaphoreTake(data_mtx, portMAX_DELAY);
+            g_lux = LUX_ALARM_VALUE;
+            xSemaphoreGive(data_mtx);
+            xEventGroupSetBits(eg, EVENT_FLAG_LIGHT_INTENSITY_OUT_OF_RANGE);
+            printf("[%6lld ms] Task 1: Button 2 -> Light=%d lux, light flag set\n", now_ms(), LUX_ALARM_VALUE);
         }
-        gpio_set_level(p->led, 0);                            // LED off
-
-        p->running = false;
-        xSemaphoreGive(permits);                              // give the permit back
-        printf("[%6lld ms] %s: finished, permit returned (%u free)\n",
-               now_ms(), p->name, (unsigned)uxSemaphoreGetCount(permits));
-
-        ulTaskNotifyTake(pdTRUE, 0);                          // drop any stale request
+        if (b == 0) {                                  // timeout: 1 s passed, make normal data
+            EventBits_t f = xEventGroupGetBits(eg);
+            xSemaphoreTake(data_mtx, portMAX_DELAY);
+            // A value with its flag still set is kept until Task 2 has shown it.
+            if (!(f & EVENT_FLAG_AIR_QUALITY_OUT_OF_RANGE))     g_aqi = esp_random() % (AQI_NORMAL_MAX + 1);
+            if (!(f & EVENT_FLAG_LIGHT_INTENSITY_OUT_OF_RANGE)) g_lux = esp_random() % (LUX_NORMAL_MAX + 1);
+            xSemaphoreGive(data_mtx);
+        }
     }
 }
 
-/* ---------- Switch task ---------- */
-static inline bool sw1_pressed(void) { return gpio_get_level(PIN_SW1) == SW_PRESSED_LEVEL; }
-static inline bool sw2_pressed(void) { return gpio_get_level(PIN_SW2) == SW_PRESSED_LEVEL; }
-
-static void request_pump(int id) {
-    if (pumps[id].running) {
-        printf("[%6lld ms] %s already running, request ignored\n", now_ms(), pumps[id].name);
-        return;
-    }
-    xTaskNotifyGive(pumps[id].handle);                        // ask the pump task to start
+/* ---------- Task 2: monitor / display / buzzer ---------- */
+static void buzz(uint32_t ms) {
+    gpio_set_level(PIN_BUZZER, 1);
+    delay_ms(ms);
+    gpio_set_level(PIN_BUZZER, 0);
 }
 
-static void switch_task(void *pv) {
+static void task2_monitor(void *pv) {
+    const EventBits_t FLAGS = EVENT_FLAG_AIR_QUALITY_OUT_OF_RANGE | EVENT_FLAG_LIGHT_INTENSITY_OUT_OF_RANGE;
+    char v[32];
+
     while (1) {
-        if (!sw1_pressed() && !sw2_pressed()) {               // idle: poll every 10 ms
-            delay_ms(10);
-            continue;
-        }
-        delay_ms(DEBOUNCE_MS);                                // 50 ms debounce window
-        bool s1 = sw1_pressed();                              // read both switches together
-        bool s2 = sw2_pressed();
+        // Wait for an alarm flag, or wake every 1 s to refresh the normal screen.
+        EventBits_t f = xEventGroupWaitBits(eg, FLAGS, pdFALSE, pdFALSE, pdMS_TO_TICKS(REFRESH_MS));
 
-        if (s1 && s2) {
-            printf("[%6lld ms] Switch 1 + Switch 2 pressed -> request Pump C\n", now_ms());
-            request_pump(2);
-        } else if (s1) {
-            printf("[%6lld ms] Switch 1 pressed -> request Pump A\n", now_ms());
-            request_pump(0);
-        } else if (s2) {
-            printf("[%6lld ms] Switch 2 pressed -> request Pump B\n", now_ms());
-            request_pump(1);
-        }
+        if (f & EVENT_FLAG_AIR_QUALITY_OUT_OF_RANGE) {
+            xSemaphoreTake(data_mtx, portMAX_DELAY);
+            int a = g_aqi;
+            xSemaphoreGive(data_mtx);
 
-        while (sw1_pressed() || sw2_pressed()) {              // wait until both released
-            delay_ms(10);
-        }
-        delay_ms(DEBOUNCE_MS);
-    }
-}
+            snprintf(v, sizeof(v), "Air Quality: %d AQI", a);
+            show_alert("Air Quality Out of Range!", v);
+            printf("[%6lld ms] Task 2: %s -> buzzer 2 s\n", now_ms(), v);
+            buzz(BUZZER_MS);
 
-#if DEBUG_SWITCH
-// Prints the raw pin levels whenever they change. Released = idle level, pressed = other level.
-static void debug_task(void *pv) {
-    int l1 = -1, l2 = -1;
-    while (1) {
-        int a = gpio_get_level(PIN_SW1);
-        int b = gpio_get_level(PIN_SW2);
-        if (a != l1 || b != l2) {
-            l1 = a; l2 = b;
-            printf("[%6lld ms] raw levels: SW1 (GPIO%d) = %d, SW2 (GPIO%d) = %d\n",
-                   now_ms(), (int)PIN_SW1, a, (int)PIN_SW2, b);
-        }
-        delay_ms(5);
-    }
-}
-#endif
+            // Restore a normal AQI reading before clearing the flag
+            xSemaphoreTake(data_mtx, portMAX_DELAY);
+            g_aqi = esp_random() % (AQI_NORMAL_MAX + 1);
+            a = g_aqi;
+            int l = g_lux;
+            xSemaphoreGive(data_mtx);
 
-/* ---------- Display task ---------- */
-static void display_task(void *pv) {
-    int last_sig = -1;
-    while (1) {
-        bool refusing = esp_timer_get_time() < refuse_until_us;
-        int sig = refusing ? 100
-                           : ((pumps[0].running ? 1 : 0) | (pumps[1].running ? 2 : 0) | (pumps[2].running ? 4 : 0));
-        if (sig != last_sig) {                                // redraw only on change
-            last_sig = sig;
-            memset(fb, 0, sizeof(fb));
-            if (refusing) {
-                put_text_at(1, (OLED_W - 15 * 6) / 2, "No Action Taken");
-            } else if (sig == 0) {
-                put_text_at(0, 0, "Pump Start-Up Panel");
-                put_text_at(1, 0, "Sw1=A  Sw2=B  Both=C");
-                put_text_at(2, 0, "Max 2 pumps at once");
-            } else {
-                int line = 0;
-                for (int i = 0; i < 3; i++)
-                    if (pumps[i].running) line = put_wrapped(line, pumps[i].msg);
-            }
-            oled_flush();
+            xEventGroupClearBits(eg, EVENT_FLAG_AIR_QUALITY_OUT_OF_RANGE);
+            printf("[%6lld ms] Task 2: air-quality flag cleared\n", now_ms());
+            if ((xEventGroupGetBits(eg) & FLAGS) == 0) show_normal(a, l);
+
+        } else if (f & EVENT_FLAG_LIGHT_INTENSITY_OUT_OF_RANGE) {
+            xSemaphoreTake(data_mtx, portMAX_DELAY);
+            int l = g_lux;
+            xSemaphoreGive(data_mtx);
+
+            snprintf(v, sizeof(v), "Light: %d lux", l);
+            show_alert("Light Intensity Out of Range!", v);
+            printf("[%6lld ms] Task 2: %s -> buzzer 2 s\n", now_ms(), v);
+            buzz(BUZZER_MS);
+
+            // Restore a normal light reading before clearing the flag
+            xSemaphoreTake(data_mtx, portMAX_DELAY);
+            g_lux = esp_random() % (LUX_NORMAL_MAX + 1);
+            int a = g_aqi;
+            l = g_lux;
+            xSemaphoreGive(data_mtx);
+
+            xEventGroupClearBits(eg, EVENT_FLAG_LIGHT_INTENSITY_OUT_OF_RANGE);
+            printf("[%6lld ms] Task 2: light flag cleared\n", now_ms());
+            if ((xEventGroupGetBits(eg) & FLAGS) == 0) show_normal(a, l);
+
+        } else {                                       // no flag: normal screen with live values
+            xSemaphoreTake(data_mtx, portMAX_DELAY);
+            int a = g_aqi, l = g_lux;
+            xSemaphoreGive(data_mtx);
+            show_normal(a, l);
+            printf("[%6lld ms] Normal: AQI=%d Light=%d lux\n", now_ms(), a, l);
         }
-        delay_ms(50);
     }
 }
 
 void app_main(void) {
-    // LEDs: outputs, off
-    gpio_config_t leds = {
-        .pin_bit_mask = (1ULL << PIN_LED1) | (1ULL << PIN_LED2) | (1ULL << PIN_LED3),
-        .mode         = GPIO_MODE_OUTPUT,
-    };
-    gpio_config(&leds);
-    for (int i = 0; i < 3; i++) gpio_set_level(pumps[i].led, 0);
-
-    // Switches: inputs. Pull-up if pressed = low, pull-down if pressed = high.
-    gpio_config_t sws = {
-        .pin_bit_mask = (1ULL << PIN_SW1) | (1ULL << PIN_SW2),
-        .mode         = GPIO_MODE_INPUT,
-        .pull_up_en   = (SW_PRESSED_LEVEL == 0) ? GPIO_PULLUP_ENABLE   : GPIO_PULLUP_DISABLE,
-        .pull_down_en = (SW_PRESSED_LEVEL == 0) ? GPIO_PULLDOWN_DISABLE : GPIO_PULLDOWN_ENABLE,
-    };
-    gpio_config(&sws);
+    // Buzzer: output, off
+    gpio_reset_pin(PIN_BUZZER);
+    gpio_config_t bz = { .pin_bit_mask = 1ULL << PIN_BUZZER, .mode = GPIO_MODE_OUTPUT };
+    gpio_config(&bz);
+    gpio_set_level(PIN_BUZZER, 0);
 
     // I2C + OLED
     i2c_master_bus_config_t bc = {
-        .clk_source        = I2C_CLK_SRC_DEFAULT,
-        .i2c_port          = I2C_NUM_0,
-        .sda_io_num        = PIN_SDA,
-        .scl_io_num        = PIN_SCL,
-        .glitch_ignore_cnt = 7,
+        .clk_source                   = I2C_CLK_SRC_DEFAULT,
+        .i2c_port                     = I2C_NUM_0,
+        .sda_io_num                   = PIN_SDA,
+        .scl_io_num                   = PIN_SCL,
+        .glitch_ignore_cnt            = 7,
         .flags.enable_internal_pullup = true,
     };
     i2c_master_bus_handle_t bus;
     ESP_ERROR_CHECK(i2c_new_master_bus(&bc, &bus));
     oled_init(bus);
 
-    // Permit logic: counting semaphore, maximum 2, initial count 2
-    permits = xSemaphoreCreateCounting(2, 2);
-    printf("Pump panel ready: 2 start-up permits, tick rate %d Hz\n", (int)configTICK_RATE_HZ);
+    // RTOS objects
+    oled_mtx = xSemaphoreCreateMutex();
+    data_mtx = xSemaphoreCreateMutex();
+    eg       = xEventGroupCreate();
+    configASSERT(oled_mtx && data_mtx && eg);
 
-    xTaskCreate(pump_task, "Task 1", 4096, &pumps[0], PRIO_PUMP, &pumps[0].handle);
-    xTaskCreate(pump_task, "Task 2", 4096, &pumps[1], PRIO_PUMP, &pumps[1].handle);
-    xTaskCreate(pump_task, "Task 3", 4096, &pumps[2], PRIO_PUMP, &pumps[2].handle);
-    xTaskCreate(display_task, "Display", 4096, NULL, PRIO_DISPLAY, NULL);
-    xTaskCreate(switch_task,  "Switch",  4096, NULL, PRIO_SWITCH,  NULL);
-#if DEBUG_SWITCH
-    xTaskCreate(debug_task, "Debug", 3072, NULL, PRIO_DEBUG, NULL);
-#endif
+    g_aqi = esp_random() % (AQI_NORMAL_MAX + 1);
+    g_lux = esp_random() % (LUX_NORMAL_MAX + 1);
+    show_normal(g_aqi, g_lux);
+    printf("Gallery guardian ready, tick rate %d Hz\n", (int)configTICK_RATE_HZ);
+
+    xTaskCreate(task1_generator, "Task 1", 4096, NULL, PRIO_TASK1, NULL);
+    xTaskCreate(task2_monitor,   "Task 2", 4096, NULL, PRIO_TASK2, NULL);
+
+    // Buttons: detach UART0 from GPIO20/21, enable pull-ups, falling-edge ISR.
+    gpio_reset_pin(PIN_BTN1);
+    gpio_reset_pin(PIN_BTN2);
+    gpio_config_t bt = {
+        .pin_bit_mask = (1ULL << PIN_BTN1) | (1ULL << PIN_BTN2),
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+        .intr_type    = GPIO_INTR_NEGEDGE,
+    };
+    gpio_config(&bt);
+    ESP_ERROR_CHECK(gpio_install_isr_service(0));
+    ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_BTN1, btn_isr, &btn[0]));
+    ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_BTN2, btn_isr, &btn[1]));
 }
